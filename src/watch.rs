@@ -1,41 +1,33 @@
 //! `watch`: play the live WHEP stream in mpv with as little delay as possible.
 //!
-//! GStreamer's WHEP client advertises a constrained baseline H264 profile that the Broadcast Box endpoint rejects.
-//! A small HTTP proxy on loopback rewrites that offer and adds the stream key, so the key never appears in the gst-launch or mpv arguments.
-//!
-//! Video and audio leave GStreamer as two separate Matroska pipes, each read by its own mpv.
-//! Matroska stores the size of every frame. MPEG-TS does not, so a player has to wait for the next frame before it can show the current one.
+//! The receiver writes video and audio to two separate pipes, each read by its own mpv.
 //! mpv only shows frames on arrival when it plays no audio, otherwise it schedules them on the audio clock and keeps any startup backlog forever.
 //! Mute, volume and pause in the video window are mirrored to the audio player over mpv's JSON IPC.
 
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
-use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::process;
+use crate::whep::Receiver;
 
-const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Audio waiting in the player beyond this is stale and gets dropped.
 const MAX_AUDIO_BACKLOG_SECS: f64 = 0.15;
 const AUDIO_DROP_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
-const SDP_PROFILE_FROM: &str = "profile-level-id=42e016";
-const SDP_PROFILE_TO: &str =
-    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+/// Stops mpv from pacing frames itself on Wayland, which OpenGL output needs.
+///
+/// The option was renamed, and mpv refuses to start on an unknown flag but ignores one in a file.
+const VSYNC_OPTIONS: &[u8] = b"wayland-internal-vsync=no\nwayland-disable-vsync=yes\n";
 
 /// Play the live stream described by the configuration.
 pub fn run(config: &Config, stream_key: &str) -> Result<(), String> {
     let whep_url = whep_url(config);
-    let video = VideoChain::for_codec(&config.codec)?;
     let audio = config.audio_argument().is_some();
     if audio && config.audio_codec != "opus" {
         return Err(format!(
@@ -44,24 +36,18 @@ pub fn run(config: &Config, stream_key: &str) -> Result<(), String> {
         ));
     }
 
-    ensure_tools(&video, audio)?;
-
-    let proxy = start_proxy(&whep_url, stream_key)?;
+    if !command_exists("mpv") {
+        return Err("watch needs mpv in PATH.".to_string());
+    }
 
     println!(
         "Watching {}",
         crate::config::watch_url(&config.watch_base_url, stream_key)
     );
-    if audio {
-        println!("Bridge: {} video and Opus audio over pipes", video.label);
-    } else {
-        println!("Bridge: {} video over a pipe", video.label);
-    }
-
     install_signals();
 
     let mut players = Players::default();
-    let result = play(config, &proxy, &video, audio, &mut players);
+    let result = play(config, &whep_url, stream_key, audio, &mut players);
     players.stop();
     result
 }
@@ -69,17 +55,13 @@ pub fn run(config: &Config, stream_key: &str) -> Result<(), String> {
 /// The child processes of one `watch` run, stopped together on every exit path.
 #[derive(Default)]
 struct Players {
-    gst: Option<Child>,
     video: Option<Child>,
     audio: Option<Child>,
 }
 
 impl Players {
     fn stop(&mut self) {
-        for child in [&mut self.gst, &mut self.video, &mut self.audio]
-            .into_iter()
-            .flatten()
-        {
+        for child in [&mut self.video, &mut self.audio].into_iter().flatten() {
             stop_child(child, Duration::from_secs(2));
         }
     }
@@ -87,8 +69,8 @@ impl Players {
 
 fn play(
     config: &Config,
-    proxy: &Proxy,
-    video: &VideoChain,
+    whep_url: &str,
+    stream_key: &str,
     audio: bool,
     players: &mut Players,
 ) -> Result<(), String> {
@@ -96,36 +78,30 @@ fn play(
     let audio_pipe = if audio { Some(media_pipe()?) } else { None };
     let (audio_reader, audio_writer) = audio_pipe.unzip();
 
-    let mut gst = Command::new("gst-launch-1.0");
-    gst.args(gst_args(
-        &proxy.endpoint(),
-        video,
-        video_writer.as_raw_fd(),
-        audio_writer.as_ref().map(PipeWriter::as_raw_fd),
-    ))
-    .stdin(Stdio::null());
-    inherit_fd(&mut gst, video_writer.into());
-    if let Some(writer) = audio_writer {
-        inherit_fd(&mut gst, writer.into());
-    }
-    players.gst = Some(spawn(gst, "gst-launch-1.0")?);
+    // Connecting and opening the window take about as long, so they run at the same time.
+    let mut receiver = Receiver::start(whep_url, stream_key, video_writer, audio_writer)?;
 
+    let (vsync_options, mut vsync_writer) = media_pipe()?;
+    vsync_writer
+        .write_all(VSYNC_OPTIONS)
+        .map_err(|e| format!("failed to prepare the mpv options: {e}"))?;
+    drop(vsync_writer);
     let (video_ipc, video_ipc_player) = ipc_pair()?;
     let mut player = Command::new("mpv");
     player
         .args(video_mpv_args(
             video_ipc_player.as_raw_fd(),
             config.watch_hardware_decode,
-            wayland_vsync_flag(),
+            vsync_options.as_raw_fd(),
             &config.watch_mpv_args,
         ))
         // The stream must be stdin. Scripts such as thumbfast start another mpv on the same path, and an inherited fd:// would let it steal stream data.
         .stdin(Stdio::from(video_reader));
     inherit_fd(&mut player, video_ipc_player.into());
+    inherit_fd(&mut player, vsync_options.into());
     players.video = Some(spawn(player, "mpv")?);
 
     let mut audio_ipc = None;
-    let mut audio_drain = None;
     if let Some(reader) = audio_reader {
         let (ipc, ipc_player) = ipc_pair()?;
         let mut player = Command::new("mpv");
@@ -133,11 +109,6 @@ fn play(
             ipc_player.as_raw_fd(),
             &config.watch_mpv_args,
         ));
-        audio_drain = Some(
-            reader
-                .try_clone()
-                .map_err(|e| format!("failed to duplicate the audio pipe: {e}"))?,
-        );
         player.stdin(Stdio::from(reader));
         inherit_fd(&mut player, ipc_player.into());
         players.audio = Some(spawn(player, "the mpv audio player")?);
@@ -151,14 +122,12 @@ fn play(
         audio_ipc = Some(ipc);
     }
 
-    let ready = Arc::new(AtomicBool::new(false));
-    let thread_ready = Arc::clone(&ready);
     std::thread::Builder::new()
         .name("watch-controls".to_string())
-        .spawn(move || mirror_controls(video_ipc, audio_ipc, &thread_ready))
+        .spawn(move || mirror_controls(video_ipc, audio_ipc))
         .map_err(|e| format!("failed to start the mpv control thread: {e}"))?;
 
-    monitor(players, audio_drain, &ready)
+    monitor(players, &mut receiver)
 }
 
 fn media_pipe() -> Result<(PipeReader, PipeWriter), String> {
@@ -193,9 +162,8 @@ fn spawn(mut command: Command, name: &str) -> Result<Child, String> {
 
 /// Forward mute, volume and pause from the video window to the audio player.
 ///
-/// Also reports when mpv has opened the stream.
 /// The audio keeps running muted during a pause, so it is still live afterwards.
-fn mirror_controls(video: UnixStream, mut audio: Option<UnixStream>, ready: &AtomicBool) {
+fn mirror_controls(video: UnixStream, mut audio: Option<UnixStream>) {
     // mpv quits when its control connection closes, so the writer half stays open with the reader.
     let mut writer = &video;
     for (id, property) in ["mute", "volume", "pause"].iter().enumerate() {
@@ -211,9 +179,6 @@ fn mirror_controls(video: UnixStream, mut audio: Option<UnixStream>, ready: &Ato
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if event["event"] == "file-loaded" {
-            ready.store(true, Ordering::Release);
-        }
         if let (Some(request), Some(player)) = (controls.update(&event), audio.as_mut()) {
             // The audio player is optional, so losing it must not close the video window.
             let _ = writeln!(player, "{request}");
@@ -312,98 +277,6 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-#[derive(Debug)]
-struct VideoChain {
-    label: &'static str,
-    caps: &'static str,
-    depay: &'static str,
-    parse: &'static [&'static str],
-    parsed_caps: &'static str,
-}
-
-impl VideoChain {
-    fn for_codec(codec: &str) -> Result<Self, String> {
-        match codec {
-            // gpu-screen-recorder resolves "auto" to H264.
-            "h264" | "auto" => Ok(VideoChain {
-                label: "H264",
-                caps: "application/x-rtp,media=video,encoding-name=H264",
-                depay: "rtph264depay",
-                parse: &["h264parse", "config-interval=-1"],
-                parsed_caps: "video/x-h264,stream-format=avc3,alignment=au",
-            }),
-            "hevc" => Ok(VideoChain {
-                label: "HEVC",
-                caps: "application/x-rtp,media=video,encoding-name=H265",
-                depay: "rtph265depay",
-                parse: &["h265parse", "config-interval=-1"],
-                parsed_caps: "video/x-h265,stream-format=hev1,alignment=au",
-            }),
-            "av1" => Ok(VideoChain {
-                label: "AV1",
-                caps: "application/x-rtp,media=video,encoding-name=AV1",
-                depay: "rtpav1depay",
-                parse: &["av1parse"],
-                parsed_caps: "video/x-av1,stream-format=obu-stream,alignment=tu",
-            }),
-            "vp9" => Ok(VideoChain {
-                label: "VP9",
-                caps: "application/x-rtp,media=video,encoding-name=VP9",
-                depay: "rtpvp9depay",
-                parse: &["vp9parse"],
-                parsed_caps: "video/x-vp9,alignment=frame",
-            }),
-            "vp8" => Err(
-                "watch does not support VP8. Set codec to h264, hevc, av1 or vp9."
-                    .to_string(),
-            ),
-            other => Err(format!(
-                "watch does not support the {other:?} video codec. Set codec to h264, hevc, av1 or vp9."
-            )),
-        }
-    }
-
-    fn parse_element(&self) -> &'static str {
-        self.parse[0]
-    }
-}
-
-fn ensure_tools(video: &VideoChain, audio: bool) -> Result<(), String> {
-    let missing_programs: Vec<&str> = ["gst-launch-1.0", "gst-inspect-1.0", "mpv"]
-        .into_iter()
-        .filter(|program| !command_exists(program))
-        .collect();
-    if !missing_programs.is_empty() {
-        return Err(format!(
-            "watch needs these programs in PATH: {}. Install GStreamer and mpv.",
-            missing_programs.join(", ")
-        ));
-    }
-
-    let mut elements = vec![
-        "whepclientsrc",
-        video.depay,
-        video.parse_element(),
-        "matroskamux",
-        "fdsink",
-    ];
-    if audio {
-        elements.extend(["rtpopusdepay", "opusparse"]);
-    }
-
-    let missing_elements: Vec<&str> = elements
-        .into_iter()
-        .filter(|element| !gst_element_exists(element))
-        .collect();
-    if !missing_elements.is_empty() {
-        return Err(format!(
-            "watch is missing GStreamer elements: {}. Install gst-plugins-base, gst-plugins-good and gst-plugins-bad, plus the rswebrtc plugin (gst-plugin-rswebrtc on Arch, gstreamer1.0-plugins-rs on Debian and Ubuntu).",
-            missing_elements.join(", ")
-        ));
-    }
-    Ok(())
-}
-
 fn command_exists(name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
@@ -419,106 +292,10 @@ fn command_exists(name: &str) -> bool {
     })
 }
 
-fn gst_element_exists(name: &str) -> bool {
-    Command::new("gst-inspect-1.0")
-        .arg(name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn gst_args(
-    whep_endpoint: &str,
-    video: &VideoChain,
-    video_fd: RawFd,
-    audio_fd: Option<RawFd>,
-) -> Vec<String> {
-    let mut args: Vec<String> = ["-q", "whepclientsrc", "name=src"]
-        .map(str::to_string)
-        .to_vec();
-    args.push(format!("signaller::whep-endpoint={whep_endpoint}"));
-
-    args.extend(
-        [
-            "src.video_0",
-            "!",
-            "queue",
-            "!",
-            video.caps,
-            "!",
-            video.depay,
-            "!",
-        ]
-        .map(str::to_string),
-    );
-    args.extend(video.parse.iter().map(|token| token.to_string()));
-    args.extend(["!", video.parsed_caps, "!"].map(str::to_string));
-    args.extend(matroska_sink(video_fd));
-
-    if let Some(audio_fd) = audio_fd {
-        args.extend(
-            [
-                "src.audio_0",
-                "!",
-                "queue",
-                "!",
-                "application/x-rtp,media=audio,encoding-name=OPUS",
-                "!",
-                "rtpopusdepay",
-                "!",
-                "opusparse",
-                "!",
-            ]
-            .map(str::to_string),
-        );
-        args.extend(matroska_sink(audio_fd));
-    }
-    args
-}
-
-/// Mux one stream into live Matroska and write every frame to the descriptor at once.
-fn matroska_sink(fd: RawFd) -> Vec<String> {
-    let mut args = [
-        "matroskamux",
-        "streamable=true",
-        "min-cluster-duration=0",
-        "max-cluster-duration=0",
-        "!",
-        "fdsink",
-        "sync=false",
-        "async=false",
-    ]
-    .map(str::to_string)
-    .to_vec();
-    args.push(format!("fd={fd}"));
-    args
-}
-
-/// The flag that stops mpv from pacing frames itself on Wayland, which OpenGL output needs.
-///
-/// mpv refuses to start on unknown options, so ask it which spelling it knows.
-fn wayland_vsync_flag() -> &'static str {
-    let current = "--wayland-internal-vsync=no";
-    let known = Command::new("mpv")
-        .args(["--no-config", current, "--version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if known {
-        current
-    } else {
-        "--wayland-disable-vsync=yes"
-    }
-}
-
 fn video_mpv_args(
     ipc_fd: RawFd,
     hardware_decode: bool,
-    vsync_flag: &str,
+    options_fd: RawFd,
     extra: &[String],
 ) -> Vec<String> {
     let hwdec = if hardware_decode { "auto-safe" } else { "no" };
@@ -532,7 +309,7 @@ fn video_mpv_args(
         "--force-seekable=no".to_string(),
         format!("--hwdec={hwdec}"),
         // Presenting must not wait for vsync. Frames queue up while the window opens, and a 60 Hz display can never drain a 60 fps backlog.
-        vsync_flag.to_string(),
+        format!("--include=/proc/self/fd/{options_fd}"),
         "--vulkan-swap-mode=mailbox".to_string(),
         "--opengl-swapinterval=0".to_string(),
     ];
@@ -576,41 +353,26 @@ fn extra_mpv_args(extra: &[String]) -> impl Iterator<Item = String> + '_ {
         .filter(|argument| !argument.is_empty())
 }
 
-fn monitor(
-    players: &mut Players,
-    mut audio_drain: Option<PipeReader>,
-    ready: &AtomicBool,
-) -> Result<(), String> {
+fn monitor(players: &mut Players, receiver: &mut Receiver) -> Result<(), String> {
     let deadline = Instant::now() + STREAM_READY_TIMEOUT;
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let gst_status = exit_status(&mut players.gst, "gst-launch-1.0")?;
-        let mpv_status = exit_status(&mut players.video, "mpv")?;
-        if let Some(status) = gst_status {
-            if status.success() {
-                return Ok(());
-            }
-            return Err(format!(
-                "the WHEP bridge stopped ({status}). Check that the stream is live and that codec matches the stream."
-            ));
+        let player = exit_status(&mut players.video, "mpv")?;
+        // mpv also exits when the receiver closes its pipe, and then the receiver knows the reason.
+        if let Some(failure) = receiver.failure() {
+            return Err(failure);
         }
-        if let Some(status) = mpv_status {
+        if let Some(status) = player {
             if status.success() {
                 return Ok(());
             }
             return Err(format!("mpv exited ({status})"));
         }
-        if audio_drain.is_some() && exit_status(&mut players.audio, "mpv")?.is_some() {
-            // Without a reader the bridge would fail on the closed pipe and take the video down.
-            if let Some(mut reader) = audio_drain.take() {
-                std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
-            }
-        }
-        if !ready.load(Ordering::Acquire) && Instant::now() >= deadline {
+        if !receiver.is_ready() && Instant::now() >= deadline {
             return Err(
-                "timed out waiting for the WHEP stream. Check that the stream is live and that codec matches the stream."
+                "timed out waiting for the stream. Check that it is live and that this network allows UDP."
                     .to_string(),
             );
         }
@@ -673,412 +435,10 @@ fn install_signals() {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Request {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-struct Upstream {
-    origin: String,
-    path: String,
-    agent: ureq::Agent,
-    auth: ureq::http::HeaderValue,
-}
-
-struct Proxy {
-    port: u16,
-    endpoint_path: String,
-}
-
-impl Proxy {
-    fn endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}{}", self.port, self.endpoint_path)
-    }
-}
-
-fn start_proxy(upstream_url: &str, stream_key: &str) -> Result<Proxy, String> {
-    let (origin, path) = split_url(upstream_url)?;
-    let auth = ureq::http::HeaderValue::from_str(&format!("Bearer {stream_key}"))
-        .map_err(|_| "the stream key cannot be sent in an HTTP header".to_string())?;
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(PROXY_TIMEOUT))
-        .build()
-        .new_agent();
-
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("failed to start the WHEP proxy: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("failed to read the WHEP proxy address: {e}"))?
-        .port();
-
-    let endpoint_path = path.clone();
-    let upstream = Upstream {
-        origin,
-        path,
-        agent,
-        auth,
-    };
-    std::thread::Builder::new()
-        .name("whep-proxy".to_string())
-        .spawn(move || serve(listener, upstream))
-        .map_err(|e| format!("failed to start the WHEP proxy: {e}"))?;
-
-    Ok(Proxy {
-        port,
-        endpoint_path,
-    })
-}
-
-fn split_url(url: &str) -> Result<(String, String), String> {
-    let url = url.trim();
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| format!("invalid WHEP URL {url:?}"))?;
-    if scheme != "http" && scheme != "https" {
-        return Err(format!(
-            "WHEP URL must start with http:// or https:// (got {url:?})"
-        ));
-    }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err(format!("WHEP URL has no host (got {url:?})"));
-    }
-    let tail = &rest[authority_end..];
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    let path = &tail[..path_end];
-    let path = if path.is_empty() || path == "/" {
-        "/".to_string()
-    } else {
-        path.trim_end_matches('/').to_string()
-    };
-    Ok((format!("{scheme}://{authority}"), path))
-}
-
-fn serve(listener: TcpListener, upstream: Upstream) {
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
-                if let Err(error) = handle_connection(stream, &upstream) {
-                    eprintln!("gsr-broadcastbox: WHEP proxy: {error}");
-                }
-            }
-            Err(error) => {
-                eprintln!("gsr-broadcastbox: WHEP proxy stopped: {error}");
-                return;
-            }
-        }
-    }
-}
-
-fn handle_connection(mut stream: TcpStream, upstream: &Upstream) -> Result<(), String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let local_origin = stream
-        .local_addr()
-        .map(|address| format!("http://{address}"))
-        .map_err(|e| format!("failed to read the proxy address: {e}"))?;
-    let reader_stream = stream
-        .try_clone()
-        .map_err(|e| format!("failed to read the proxy request: {e}"))?;
-    let mut reader = BufReader::new(reader_stream);
-
-    let request = match read_request(&mut reader) {
-        Ok(Some(request)) => request,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            let _ = write_response(&mut stream, 400, &[], error.as_bytes());
-            return Ok(());
-        }
-    };
-
-    if request.method == "OPTIONS" {
-        let headers = vec![
-            ("Access-Control-Allow-Headers".to_string(), "*".to_string()),
-            ("Access-Control-Allow-Methods".to_string(), "*".to_string()),
-            ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
-        ];
-        return write_response(&mut stream, 204, &headers, &[]);
-    }
-
-    if !matches!(request.method.as_str(), "POST" | "PATCH" | "DELETE") {
-        return write_response(&mut stream, 405, &[], b"method not allowed");
-    }
-
-    let body = if request.method == "POST" {
-        rewrite_offer(&request.body)?
-    } else {
-        request.body.clone()
-    };
-    let url = format!("{}{}", upstream.origin, request.target);
-    let mut builder = ureq::http::Request::builder()
-        .method(request.method.as_str())
-        .uri(&url);
-    builder = builder.header("Authorization", upstream.auth.clone());
-    for (name, value) in &request.headers {
-        if forward_request_header(name) {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-    }
-    let upstream_request = builder
-        .body(body)
-        .map_err(|e| format!("failed to build the WHEP request: {e}"))?;
-
-    let mut response = match upstream.agent.run(upstream_request) {
-        Ok(response) => response,
-        Err(error) => {
-            let message = format!("WHEP upstream request failed: {error}");
-            eprintln!("gsr-broadcastbox: {message}");
-            return write_response(&mut stream, 502, &[], message.as_bytes());
-        }
-    };
-
-    let status = response.status().as_u16();
-    let mut headers = Vec::new();
-    for (name, value) in response.headers() {
-        if skip_response_header(name.as_str()) {
-            continue;
-        }
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        if name.as_str().eq_ignore_ascii_case("location") {
-            headers.push((
-                name.to_string(),
-                rewrite_location(value, upstream, &local_origin),
-            ));
-        } else {
-            headers.push((name.to_string(), value.to_string()));
-        }
-    }
-
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY_BYTES as u64)
-        .read_to_vec()
-        .map_err(|e| format!("failed to read the WHEP response: {e}"))?;
-    write_response(&mut stream, status, &headers, &body)
-}
-
-fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<Request>, String> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(error) => return Err(format!("failed to read the request line: {error}")),
-    }
-
-    let line = line.trim_end_matches(['\r', '\n']);
-    if line.is_empty() {
-        return Err("empty request line".to_string());
-    }
-    let mut parts = line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| "missing request method".to_string())?
-        .to_ascii_uppercase();
-    let target = parts
-        .next()
-        .ok_or_else(|| "missing request target".to_string())?
-        .to_string();
-    if !target.starts_with('/') {
-        return Err(format!("unsupported request target {target:?}"));
-    }
-
-    let mut headers = Vec::new();
-    let mut total = line.len();
-    loop {
-        let mut header = String::new();
-        let read = reader
-            .read_line(&mut header)
-            .map_err(|e| format!("failed to read a request header: {e}"))?;
-        if read == 0 {
-            return Err("connection closed while reading request headers".to_string());
-        }
-        total += read;
-        if total > MAX_HEADER_BYTES {
-            return Err("request headers are too large".to_string());
-        }
-        let header = header.trim_end_matches(['\r', '\n']);
-        if header.is_empty() {
-            break;
-        }
-        let Some((name, value)) = header.split_once(':') else {
-            return Err(format!("malformed request header {header:?}"));
-        };
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-
-    let content_length = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| {
-            value
-                .parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length {value:?}"))
-        })
-        .transpose()?
-        .unwrap_or(0);
-    if content_length > MAX_BODY_BYTES {
-        return Err("request body is too large".to_string());
-    }
-
-    let mut body = vec![0u8; content_length];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| format!("failed to read the request body: {e}"))?;
-
-    Ok(Some(Request {
-        method,
-        target,
-        headers,
-        body,
-    }))
-}
-
-fn rewrite_offer(body: &[u8]) -> Result<Vec<u8>, String> {
-    let text =
-        std::str::from_utf8(body).map_err(|_| "the WHEP offer is not valid UTF-8".to_string())?;
-    let mut out = String::with_capacity(body.len() + 64);
-    let mut changed = false;
-
-    for line in text.split_inclusive('\n') {
-        let (content, ending) = if let Some(content) = line.strip_suffix("\r\n") {
-            (content, "\r\n")
-        } else if let Some(content) = line.strip_suffix('\n') {
-            (content, "\n")
-        } else {
-            (line, "")
-        };
-
-        if content.starts_with("a=fmtp:") && content.contains(SDP_PROFILE_FROM) {
-            let params = &content["a=fmtp:".len()..];
-            let Some(payload) = params.split_whitespace().next() else {
-                out.push_str(line);
-                continue;
-            };
-            out.push_str("a=fmtp:");
-            out.push_str(payload);
-            out.push(' ');
-            out.push_str(SDP_PROFILE_TO);
-            out.push_str(ending);
-            changed = true;
-        } else {
-            out.push_str(line);
-        }
-    }
-
-    Ok(if changed {
-        out.into_bytes()
-    } else {
-        body.to_vec()
-    })
-}
-
-fn rewrite_location(value: &str, upstream: &Upstream, local_origin: &str) -> String {
-    let path = if let Some(rest) = value
-        .strip_prefix("http://")
-        .or_else(|| value.strip_prefix("https://"))
-    {
-        match rest.find('/') {
-            Some(index) => &rest[index..],
-            None => "/",
-        }
-    } else {
-        value
-    };
-
-    let path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("{}/{}", upstream.path.trim_end_matches('/'), path)
-    };
-    format!("{local_origin}{path}")
-}
-
-fn forward_request_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "content-type" | "accept" | "if-match"
-    )
-}
-
-fn skip_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "upgrade"
-            | "content-encoding"
-    )
-}
-
-fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> Result<(), String> {
-    let mut response = Vec::with_capacity(body.len() + 256);
-    write!(
-        &mut response,
-        "HTTP/1.1 {status} {}\r\n",
-        reason_phrase(status)
-    )
-    .map_err(|e| format!("failed to build the proxy response: {e}"))?;
-    for (name, value) in headers {
-        write!(&mut response, "{name}: {value}\r\n")
-            .map_err(|e| format!("failed to build the proxy response: {e}"))?;
-    }
-    write!(
-        &mut response,
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .map_err(|e| format!("failed to build the proxy response: {e}"))?;
-    response.extend_from_slice(body);
-    stream
-        .write_all(&response)
-        .map_err(|e| format!("failed to write the proxy response: {e}"))?;
-    let _ = stream.flush();
-    Ok(())
-}
-
-fn reason_phrase(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Content Too Large",
-        502 => "Bad Gateway",
-        504 => "Gateway Timeout",
-        _ => "Unknown",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::sync::mpsc;
-
-    const VSYNC: &str = "--wayland-internal-vsync=no";
 
     fn config() -> Config {
         Config::default()
@@ -1110,108 +470,19 @@ mod tests {
     }
 
     #[test]
-    fn offer_profile_is_rewritten_and_line_endings_are_kept() {
-        let offer =
-            b"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fmtp:96 profile-level-id=42e016\r\n";
-        let rewritten = rewrite_offer(offer).unwrap();
-        let text = String::from_utf8(rewritten).unwrap();
-        assert!(text.contains(
-            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
-        ));
-    }
-
-    #[test]
-    fn an_offer_without_the_old_profile_is_unchanged() {
-        let offer = b"v=0\r\na=fmtp:96 profile-level-id=42e01f\r\n";
-        assert_eq!(rewrite_offer(offer).unwrap(), offer.to_vec());
-    }
-
-    #[test]
-    fn urls_are_split_into_origin_and_path() {
-        assert_eq!(
-            split_url("https://broadcast.example/api/whep").unwrap(),
-            (
-                "https://broadcast.example".to_string(),
-                "/api/whep".to_string()
-            )
-        );
-        assert_eq!(
-            split_url("http://127.0.0.1:8080/api/whep/").unwrap(),
-            ("http://127.0.0.1:8080".to_string(), "/api/whep".to_string())
-        );
-        assert_eq!(
-            split_url("https://broadcast.example").unwrap(),
-            ("https://broadcast.example".to_string(), "/".to_string())
-        );
-    }
-
-    #[test]
-    fn locations_are_rewritten_to_the_local_proxy() {
-        let upstream = Upstream {
-            origin: "https://broadcast.example".to_string(),
-            path: "/api/whep".to_string(),
-            agent: ureq::Agent::config_builder().build().new_agent(),
-            auth: ureq::http::HeaderValue::from_static("Bearer test"),
-        };
-
-        assert_eq!(
-            rewrite_location("/api/whep/session", &upstream, "http://127.0.0.1:9999"),
-            "http://127.0.0.1:9999/api/whep/session"
-        );
-        assert_eq!(
-            rewrite_location(
-                "https://broadcast.example/api/whep/session",
-                &upstream,
-                "http://127.0.0.1:9999"
-            ),
-            "http://127.0.0.1:9999/api/whep/session"
-        );
-        assert_eq!(
-            rewrite_location("session", &upstream, "http://127.0.0.1:9999"),
-            "http://127.0.0.1:9999/api/whep/session"
-        );
-    }
-
-    #[test]
-    fn gst_arguments_use_named_pads_and_never_include_the_key() {
-        let video = VideoChain::for_codec("h264").unwrap();
-        let args = gst_args("http://127.0.0.1:1234/api/whep", &video, 7, Some(9));
-        let joined = args.join(" ");
-        assert!(joined.contains("src.video_0"));
-        assert!(joined.contains("src.audio_0"));
-        assert!(joined.contains("signaller::whep-endpoint=http://127.0.0.1:1234/api/whep"));
-        assert!(joined.contains("h264parse config-interval=-1"));
-        assert!(!joined.contains("auth-token"));
-        assert!(!joined.contains("secret"));
-        assert!(args.iter().all(|argument| !argument.contains(' ')));
-    }
-
-    #[test]
-    fn video_and_audio_use_separate_muxers() {
-        let video = VideoChain::for_codec("h264").unwrap();
-        let args = gst_args("http://127.0.0.1:1/api/whep", &video, 7, Some(9));
-        let muxers = args.iter().filter(|argument| *argument == "matroskamux");
-        assert_eq!(muxers.count(), 2);
-        assert!(args.contains(&"fd=7".to_string()));
-        assert!(args.contains(&"fd=9".to_string()));
-
-        let args = gst_args("http://127.0.0.1:1/api/whep", &video, 7, None);
-        assert!(!args.contains(&"src.audio_0".to_string()));
-    }
-
-    #[test]
     fn the_video_player_shows_frames_on_arrival() {
-        let args = video_mpv_args(8, false, VSYNC, &[]);
+        let args = video_mpv_args(8, false, 9, &[]);
         assert!(args.contains(&"--untimed=yes".to_string()));
         assert!(args.contains(&"--audio=no".to_string()));
         assert!(args.contains(&"--hwdec=no".to_string()));
         assert!(args.contains(&"--input-ipc-client=fd://8".to_string()));
+        assert!(args.contains(&"--include=/proc/self/fd/9".to_string()));
         assert_eq!(args.last().unwrap(), "-");
     }
 
     #[test]
     fn mpv_can_use_hardware_decode() {
-        let args = video_mpv_args(8, true, VSYNC, &[]);
+        let args = video_mpv_args(8, true, 9, &[]);
         assert!(args.contains(&"--hwdec=auto-safe".to_string()));
         assert!(!args.contains(&"--hwdec=no".to_string()));
     }
@@ -1223,7 +494,7 @@ mod tests {
             " --untimed=no ".to_string(),
             "  ".to_string(),
         ];
-        let args = video_mpv_args(8, false, VSYNC, &extra);
+        let args = video_mpv_args(8, false, 9, &extra);
         let position = |flag: &str| args.iter().position(|argument| argument == flag).unwrap();
         assert!(position("--untimed=yes") < position("--untimed=no"));
         assert!(position("--mute=yes") < position("-"));
@@ -1288,103 +559,5 @@ mod tests {
         reader.read_to_string(&mut output).unwrap();
         assert_eq!(output, "ok\n");
         assert!(child.wait().unwrap().success());
-    }
-
-    #[test]
-    fn vp8_is_rejected_with_a_clear_message() {
-        let error = VideoChain::for_codec("vp8").unwrap_err();
-        assert!(error.contains("VP8"));
-        assert!(VideoChain::for_codec("h264").is_ok());
-        assert!(VideoChain::for_codec("auto").is_ok());
-    }
-
-    #[test]
-    fn the_proxy_rewrites_the_offer_and_injects_auth() {
-        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let (sender, receiver) = mpsc::channel();
-
-        let upstream_thread = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = upstream.accept().unwrap();
-                let reader_stream = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(reader_stream);
-                let request = read_request(&mut reader).unwrap().unwrap();
-                sender.send(request.clone()).unwrap();
-
-                let (status, headers, body) = if request.method == "POST" {
-                    (
-                        201,
-                        vec![("Location".to_string(), "/api/whep/session-1".to_string())],
-                        b"answer".to_vec(),
-                    )
-                } else {
-                    (200, Vec::new(), Vec::new())
-                };
-                write_response(&mut stream, status, &headers, &body).unwrap();
-            }
-        });
-
-        let proxy = start_proxy(
-            &format!("http://127.0.0.1:{upstream_port}/api/whep"),
-            "secret",
-        )
-        .unwrap();
-
-        let offer = b"v=0\r\na=fmtp:97 profile-level-id=42e016\r\n";
-        let post = proxy_request(&proxy.endpoint(), "POST", offer);
-        assert!(post.starts_with("HTTP/1.1 201 Created"));
-        assert!(post
-            .to_ascii_lowercase()
-            .contains("location: http://127.0.0.1:"));
-
-        let session = format!("{}/session-1", proxy.endpoint());
-        let patch = proxy_request(&session, "PATCH", b"fragment");
-        assert!(patch.starts_with("HTTP/1.1 200 OK"));
-
-        let post = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(post.method, "POST");
-        assert_eq!(post.target, "/api/whep");
-        assert_eq!(header(&post, "authorization"), Some("Bearer secret"));
-        let body = String::from_utf8(post.body).unwrap();
-        assert!(body.contains(
-            "a=fmtp:97 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-        ));
-
-        let patch = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(patch.method, "PATCH");
-        assert_eq!(patch.target, "/api/whep/session-1");
-        assert_eq!(header(&patch, "authorization"), Some("Bearer secret"));
-        assert_eq!(patch.body, b"fragment".to_vec());
-
-        upstream_thread.join().unwrap();
-    }
-
-    fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-        request
-            .headers
-            .iter()
-            .find(|(header, _)| header.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn proxy_request(url: &str, method: &str, body: &[u8]) -> String {
-        let (_, rest) = url.split_once("://").unwrap();
-        let (authority, path) = match rest.split_once('/') {
-            Some((authority, path)) => (authority, format!("/{path}")),
-            None => (rest, "/".to_string()),
-        };
-        let mut stream = TcpStream::connect(authority).unwrap();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .unwrap();
-        stream.write_all(body).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
     }
 }

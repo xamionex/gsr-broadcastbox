@@ -11,6 +11,7 @@ pub mod commands;
 pub mod config;
 pub mod config_file;
 pub mod daemon;
+pub mod mkv;
 pub mod monitors;
 pub mod notify;
 pub mod process;
@@ -19,6 +20,7 @@ pub mod stream;
 pub mod tray;
 pub mod tui;
 pub mod watch;
+pub mod whep;
 
 /// Parse the command line and run it.
 ///

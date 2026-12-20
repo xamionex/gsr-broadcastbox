@@ -62,7 +62,7 @@ Options:
 const WATCH_HELP: &str = "\
 Usage: gsr-broadcastbox watch [key] [options]
 
-Play the live stream in mpv through a local GStreamer bridge.
+Play the live stream in mpv with as little delay as possible.
 
 Options:
   -k, --key <key>         Stream key (defaults to stream_key or your username)
