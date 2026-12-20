@@ -59,7 +59,9 @@ The first run creates `~/.config/gsr-broadcastbox/config.toml` with commented de
 
 An empty `stream_key` uses your username. `monitor = "current"` follows the output with the active window, workspace or cursor when the stream starts.
 
-`watch` uses software decoding with four threads by default for the lowest latency. Set `watch_hardware_decode = true` to use mpv hardware decoding instead. Hardware decoding uses less CPU but measured higher latency. The player keeps a 0.2 s demuxer readahead and a 0.05 s audio buffer. Smaller audio buffers built a large playback backlog in testing. Playback starts muted. Add mpv flags with `watch_mpv_args`, or repeat `--mpv-arg` for a single run. Later flags win, so `gsr-broadcastbox watch --mpv-arg=--mute=no` restores audio and `--mpv-arg=--demuxer-readahead-secs=1` restores the older readahead.
+`watch` shows every frame as soon as it arrives. Video and audio are passed to two mpv processes over separate pipes, because mpv delays video to match its audio clock when one process plays both. The audio player has no window. Mute, volume and pause in the video window also apply to it, and a pause only mutes the audio so that it stays live. Audio plays about 50 ms behind the video.
+
+Software decoding is the default because it measured lower latency. Set `watch_hardware_decode = true` to use mpv hardware decoding instead. Playback starts muted. Add mpv flags with `watch_mpv_args`, or repeat `--mpv-arg` for a single run. They apply to both players and later flags win, so `gsr-broadcastbox watch --mpv-arg=--mute=no` restores audio. Video is presented without waiting for vsync. `--mpv-arg=--vulkan-swap-mode=fifo` restores vsync at the cost of several hundred milliseconds of delay.
 
 ## Commands
 

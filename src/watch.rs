@@ -1,32 +1,33 @@
-//! `watch`: play the live WHEP stream in mpv through a local MPEG-TS bridge.
+//! `watch`: play the live WHEP stream in mpv with as little delay as possible.
 //!
-//! GStreamer's WHEP client advertises a constrained baseline H264 profile that
-//! the Broadcast Box endpoint rejects. A small HTTP proxy on loopback rewrites
-//! that offer and adds the stream key, so the key never appears in the
-//! gst-launch or mpv arguments. The bridge remuxes the WebRTC RTP streams into
-//! MPEG-TS and a loopback relay serves mpv a current program table before the
-//! live packets. The relay is needed because tcpserversink sends every new
-//! client the original caps streamheader, which can predate the video stream.
+//! GStreamer's WHEP client advertises a constrained baseline H264 profile that the Broadcast Box endpoint rejects.
+//! A small HTTP proxy on loopback rewrites that offer and adds the stream key, so the key never appears in the gst-launch or mpv arguments.
+//!
+//! Video and audio leave GStreamer as two separate Matroska pipes, each read by its own mpv.
+//! Matroska stores the size of every frame. MPEG-TS does not, so a player has to wait for the next frame before it can show the current one.
+//! mpv only shows frames on arrival when it plays no audio, otherwise it schedules them on the audio clock and keeps any startup backlog forever.
+//! Mute, volume and pause in the video window are mirrored to the audio player over mpv's JSON IPC.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::process;
 
 const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
-const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(15);
-const BRIDGE_STREAMS_TIMEOUT: Duration = Duration::from_secs(20);
-const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(200);
+const STREAM_READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// Audio waiting in the player beyond this is stale and gets dropped.
+const MAX_AUDIO_BACKLOG_SECS: f64 = 0.15;
+const AUDIO_DROP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-const TS_PACKET_SIZE: usize = 188;
-const TS_SYNC_BYTE: u8 = 0x47;
-const PMT_TABLE_ID: u8 = 0x02;
 const SDP_PROFILE_FROM: &str = "profile-level-id=42e016";
 const SDP_PROFILE_TO: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
@@ -46,71 +47,241 @@ pub fn run(config: &Config, stream_key: &str) -> Result<(), String> {
     ensure_tools(&video, audio)?;
 
     let proxy = start_proxy(&whep_url, stream_key)?;
-    let bridge_port = free_tcp_port()?;
 
     println!(
         "Watching {}",
         crate::config::watch_url(&config.watch_base_url, stream_key)
     );
     if audio {
-        println!("Bridge: {} video and Opus audio over MPEG-TS", video.label);
+        println!("Bridge: {} video and Opus audio over pipes", video.label);
     } else {
-        println!("Bridge: {} video over MPEG-TS", video.label);
+        println!("Bridge: {} video over a pipe", video.label);
     }
 
     install_signals();
 
-    let mut gst = Command::new("gst-launch-1.0")
-        .args(gst_args(&proxy.endpoint(), bridge_port, &video, audio))
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("failed to start gst-launch-1.0: {e}"))?;
+    let mut players = Players::default();
+    let result = play(config, &proxy, &video, audio, &mut players);
+    players.stop();
+    result
+}
 
-    let ready = wait_for_listener(&mut gst, bridge_port);
-    if ready.is_err() || SHUTDOWN.load(Ordering::Relaxed) {
-        stop_child(&mut gst, Duration::from_secs(2));
-        return ready;
-    }
+/// The child processes of one `watch` run, stopped together on every exit path.
+#[derive(Default)]
+struct Players {
+    gst: Option<Child>,
+    video: Option<Child>,
+    audio: Option<Child>,
+}
 
-    let expected_streams = if audio { 2 } else { 1 };
-    let relay = match Relay::start(bridge_port, expected_streams) {
-        Ok(relay) => relay,
-        Err(error) => {
-            stop_child(&mut gst, Duration::from_secs(2));
-            return Err(error);
+impl Players {
+    fn stop(&mut self) {
+        for child in [&mut self.gst, &mut self.video, &mut self.audio]
+            .into_iter()
+            .flatten()
+        {
+            stop_child(child, Duration::from_secs(2));
         }
-    };
-
-    let ready = relay.wait_ready(&mut gst);
-    if ready.is_err() || SHUTDOWN.load(Ordering::Relaxed) {
-        relay.stop();
-        stop_child(&mut gst, Duration::from_secs(2));
-        return ready;
     }
+}
 
-    let mut mpv = Command::new("mpv")
-        .args(mpv_args(
-            relay.port,
+fn play(
+    config: &Config,
+    proxy: &Proxy,
+    video: &VideoChain,
+    audio: bool,
+    players: &mut Players,
+) -> Result<(), String> {
+    let (video_reader, video_writer) = media_pipe()?;
+    let audio_pipe = if audio { Some(media_pipe()?) } else { None };
+    let (audio_reader, audio_writer) = audio_pipe.unzip();
+
+    let mut gst = Command::new("gst-launch-1.0");
+    gst.args(gst_args(
+        &proxy.endpoint(),
+        video,
+        video_writer.as_raw_fd(),
+        audio_writer.as_ref().map(PipeWriter::as_raw_fd),
+    ))
+    .stdin(Stdio::null());
+    inherit_fd(&mut gst, video_writer.into());
+    if let Some(writer) = audio_writer {
+        inherit_fd(&mut gst, writer.into());
+    }
+    players.gst = Some(spawn(gst, "gst-launch-1.0")?);
+
+    let (video_ipc, video_ipc_player) = ipc_pair()?;
+    let mut player = Command::new("mpv");
+    player
+        .args(video_mpv_args(
+            video_ipc_player.as_raw_fd(),
             config.watch_hardware_decode,
+            wayland_vsync_flag(),
             &config.watch_mpv_args,
         ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| {
-            relay.stop();
-            stop_child(&mut gst, Duration::from_secs(2));
-            format!("failed to start mpv: {e}")
-        })?;
+        // The stream must be stdin. Scripts such as thumbfast start another mpv on the same path, and an inherited fd:// would let it steal stream data.
+        .stdin(Stdio::from(video_reader));
+    inherit_fd(&mut player, video_ipc_player.into());
+    players.video = Some(spawn(player, "mpv")?);
 
-    let result = monitor(&mut gst, &mut mpv, &relay);
-    relay.stop();
-    stop_child(&mut gst, Duration::from_secs(2));
-    stop_child(&mut mpv, Duration::from_secs(2));
-    result
+    let mut audio_ipc = None;
+    let mut audio_drain = None;
+    if let Some(reader) = audio_reader {
+        let (ipc, ipc_player) = ipc_pair()?;
+        let mut player = Command::new("mpv");
+        player.args(audio_mpv_args(
+            ipc_player.as_raw_fd(),
+            &config.watch_mpv_args,
+        ));
+        audio_drain = Some(
+            reader
+                .try_clone()
+                .map_err(|e| format!("failed to duplicate the audio pipe: {e}"))?,
+        );
+        player.stdin(Stdio::from(reader));
+        inherit_fd(&mut player, ipc_player.into());
+        players.audio = Some(spawn(player, "the mpv audio player")?);
+        let backlog_ipc = ipc
+            .try_clone()
+            .map_err(|e| format!("failed to duplicate the mpv control socket: {e}"))?;
+        std::thread::Builder::new()
+            .name("watch-audio-backlog".to_string())
+            .spawn(move || drop_audio_backlog(backlog_ipc))
+            .map_err(|e| format!("failed to start the audio backlog thread: {e}"))?;
+        audio_ipc = Some(ipc);
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let thread_ready = Arc::clone(&ready);
+    std::thread::Builder::new()
+        .name("watch-controls".to_string())
+        .spawn(move || mirror_controls(video_ipc, audio_ipc, &thread_ready))
+        .map_err(|e| format!("failed to start the mpv control thread: {e}"))?;
+
+    monitor(players, audio_drain, &ready)
+}
+
+fn media_pipe() -> Result<(PipeReader, PipeWriter), String> {
+    std::io::pipe().map_err(|e| format!("failed to create a media pipe: {e}"))
+}
+
+fn ipc_pair() -> Result<(UnixStream, UnixStream), String> {
+    UnixStream::pair().map_err(|e| format!("failed to create an mpv control socket: {e}"))
+}
+
+/// Keep one descriptor open in the child under the same number.
+///
+/// The command owns the descriptor, so the parent copy closes when the command is dropped.
+fn inherit_fd(command: &mut Command, fd: OwnedFd) {
+    // SAFETY: the closure only calls fcntl, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Spawn and drop the command, which closes the parent copies of inherited descriptors.
+fn spawn(mut command: Command, name: &str) -> Result<Child, String> {
+    command
+        .spawn()
+        .map_err(|e| format!("failed to start {name}: {e}"))
+}
+
+/// Forward mute, volume and pause from the video window to the audio player.
+///
+/// Also reports when mpv has opened the stream.
+/// The audio keeps running muted during a pause, so it is still live afterwards.
+fn mirror_controls(video: UnixStream, mut audio: Option<UnixStream>, ready: &AtomicBool) {
+    // mpv quits when its control connection closes, so the writer half stays open with the reader.
+    let mut writer = &video;
+    for (id, property) in ["mute", "volume", "pause"].iter().enumerate() {
+        let request = serde_json::json!({"command": ["observe_property", id + 1, property]});
+        if writeln!(writer, "{request}").is_err() {
+            return;
+        }
+    }
+
+    let mut controls = Controls::default();
+    for line in BufReader::new(&video).lines() {
+        let Ok(line) = line else { return };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if event["event"] == "file-loaded" {
+            ready.store(true, Ordering::Release);
+        }
+        if let (Some(request), Some(player)) = (controls.update(&event), audio.as_mut()) {
+            // The audio player is optional, so losing it must not close the video window.
+            let _ = writeln!(player, "{request}");
+        }
+    }
+}
+
+/// Keep the audio near the live edge.
+///
+/// Audio that arrives while the output device opens, or in a burst after a network stall, would otherwise delay playback for the rest of the session.
+fn drop_audio_backlog(player: UnixStream) {
+    let mut writer = &player;
+    let observe = serde_json::json!({"command": ["observe_property", 1, "demuxer-cache-duration"]});
+    if writeln!(writer, "{observe}").is_err() {
+        return;
+    }
+
+    let mut last_drop: Option<Instant> = None;
+    for line in BufReader::new(&player).lines() {
+        let Ok(line) = line else { return };
+        if !has_audio_backlog(&line) {
+            continue;
+        }
+        if last_drop.is_some_and(|at| at.elapsed() < AUDIO_DROP_INTERVAL) {
+            continue;
+        }
+        last_drop = Some(Instant::now());
+        let request = serde_json::json!({"command": ["drop-buffers"]});
+        if writeln!(writer, "{request}").is_err() {
+            return;
+        }
+    }
+}
+
+fn has_audio_backlog(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+        event["name"] == "demuxer-cache-duration"
+            && event["data"]
+                .as_f64()
+                .is_some_and(|seconds| seconds > MAX_AUDIO_BACKLOG_SECS)
+    })
+}
+
+#[derive(Default)]
+struct Controls {
+    mute: bool,
+    pause: bool,
+}
+
+impl Controls {
+    /// Translate a property change of the video player into a command for the audio player.
+    fn update(&mut self, event: &serde_json::Value) -> Option<serde_json::Value> {
+        if event["event"] != "property-change" {
+            return None;
+        }
+        let data = &event["data"];
+        match event["name"].as_str()? {
+            "mute" => self.mute = data.as_bool()?,
+            "pause" => self.pause = data.as_bool()?,
+            "volume" => {
+                let volume = data.as_f64()?;
+                return Some(serde_json::json!({"command": ["set_property", "volume", volume]}));
+            }
+            _ => return None,
+        }
+        let mute = self.mute || self.pause;
+        Some(serde_json::json!({"command": ["set_property", "mute", mute]}))
+    }
 }
 
 /// Derive the WHEP endpoint from the configured WHIP endpoint.
@@ -159,21 +330,21 @@ impl VideoChain {
                 caps: "application/x-rtp,media=video,encoding-name=H264",
                 depay: "rtph264depay",
                 parse: &["h264parse", "config-interval=-1"],
-                parsed_caps: "video/x-h264,stream-format=byte-stream,alignment=au",
+                parsed_caps: "video/x-h264,stream-format=avc3,alignment=au",
             }),
             "hevc" => Ok(VideoChain {
                 label: "HEVC",
                 caps: "application/x-rtp,media=video,encoding-name=H265",
                 depay: "rtph265depay",
-                parse: &["h265parse", "config-interval=1"],
-                parsed_caps: "video/x-h265,stream-format=byte-stream,alignment=au",
+                parse: &["h265parse", "config-interval=-1"],
+                parsed_caps: "video/x-h265,stream-format=hev1,alignment=au",
             }),
             "av1" => Ok(VideoChain {
                 label: "AV1",
                 caps: "application/x-rtp,media=video,encoding-name=AV1",
                 depay: "rtpav1depay",
                 parse: &["av1parse"],
-                parsed_caps: "video/x-av1,stream-format=obu-stream,alignment=frame",
+                parsed_caps: "video/x-av1,stream-format=obu-stream,alignment=tu",
             }),
             "vp9" => Ok(VideoChain {
                 label: "VP9",
@@ -183,7 +354,7 @@ impl VideoChain {
                 parsed_caps: "video/x-vp9,alignment=frame",
             }),
             "vp8" => Err(
-                "watch cannot mux VP8 into MPEG-TS. Set codec to h264, hevc, av1 or vp9."
+                "watch does not support VP8. Set codec to h264, hevc, av1 or vp9."
                     .to_string(),
             ),
             other => Err(format!(
@@ -213,8 +384,8 @@ fn ensure_tools(video: &VideoChain, audio: bool) -> Result<(), String> {
         "whepclientsrc",
         video.depay,
         video.parse_element(),
-        "mpegtsmux",
-        "tcpserversink",
+        "matroskamux",
+        "fdsink",
     ];
     if audio {
         elements.extend(["rtpopusdepay", "opusparse"]);
@@ -258,43 +429,35 @@ fn gst_element_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn gst_args(whep_endpoint: &str, bridge_port: u16, video: &VideoChain, audio: bool) -> Vec<String> {
-    let mut args = vec![
-        "-q".to_string(),
-        "-e".to_string(),
-        "whepclientsrc".to_string(),
-        "name=src".to_string(),
-        format!("signaller::whep-endpoint={whep_endpoint}"),
-        "src.video_0".to_string(),
-        "!".to_string(),
-        "queue".to_string(),
-        "!".to_string(),
-        video.caps.to_string(),
-        "!".to_string(),
-        video.depay.to_string(),
-        "!".to_string(),
-    ];
-    args.extend(video.parse.iter().map(|token| token.to_string()));
+fn gst_args(
+    whep_endpoint: &str,
+    video: &VideoChain,
+    video_fd: RawFd,
+    audio_fd: Option<RawFd>,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-q", "whepclientsrc", "name=src"]
+        .map(str::to_string)
+        .to_vec();
+    args.push(format!("signaller::whep-endpoint={whep_endpoint}"));
+
     args.extend(
         [
-            "!",
-            video.parsed_caps,
+            "src.video_0",
             "!",
             "queue",
             "!",
-            "mpegtsmux",
-            "name=mux",
+            video.caps,
             "!",
-            "tcpserversink",
-            "host=127.0.0.1",
+            video.depay,
+            "!",
         ]
-        .into_iter()
         .map(str::to_string),
     );
-    args.push(format!("port={bridge_port}"));
-    args.push("sync=false".to_string());
+    args.extend(video.parse.iter().map(|token| token.to_string()));
+    args.extend(["!", video.parsed_caps, "!"].map(str::to_string));
+    args.extend(matroska_sink(video_fd));
 
-    if audio {
+    if let Some(audio_fd) = audio_fd {
         args.extend(
             [
                 "src.audio_0",
@@ -307,457 +470,161 @@ fn gst_args(whep_endpoint: &str, bridge_port: u16, video: &VideoChain, audio: bo
                 "!",
                 "opusparse",
                 "!",
-                "queue",
-                "!",
-                "mux.",
             ]
-            .into_iter()
             .map(str::to_string),
         );
+        args.extend(matroska_sink(audio_fd));
     }
     args
 }
 
-fn mpv_args(relay_port: u16, hardware_decode: bool, extra: &[String]) -> Vec<String> {
-    let mut args = vec!["--force-window=yes".to_string(), "--cache=no".to_string()];
-    if hardware_decode {
-        args.push("--hwdec=auto-safe".to_string());
-        args.push("--vd-lavc-threads=1".to_string());
+/// Mux one stream into live Matroska and write every frame to the descriptor at once.
+fn matroska_sink(fd: RawFd) -> Vec<String> {
+    let mut args = [
+        "matroskamux",
+        "streamable=true",
+        "min-cluster-duration=0",
+        "max-cluster-duration=0",
+        "!",
+        "fdsink",
+        "sync=false",
+        "async=false",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    args.push(format!("fd={fd}"));
+    args
+}
+
+/// The flag that stops mpv from pacing frames itself on Wayland, which OpenGL output needs.
+///
+/// mpv refuses to start on unknown options, so ask it which spelling it knows.
+fn wayland_vsync_flag() -> &'static str {
+    let current = "--wayland-internal-vsync=no";
+    let known = Command::new("mpv")
+        .args(["--no-config", current, "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if known {
+        current
     } else {
-        // Software decoding measured lower latency than VAAPI on the reference machine.
-        args.push("--hwdec=no".to_string());
-        args.push("--vd-lavc-threads=4".to_string());
+        "--wayland-disable-vsync=yes"
     }
-    // Small buffers keep playback near the live edge. Lower audio buffers built a large backlog in testing.
-    args.push("--demuxer-readahead-secs=0.2".to_string());
-    args.push("--audio-buffer=0.05".to_string());
+}
+
+fn video_mpv_args(
+    ipc_fd: RawFd,
+    hardware_decode: bool,
+    vsync_flag: &str,
+    extra: &[String],
+) -> Vec<String> {
+    let hwdec = if hardware_decode { "auto-safe" } else { "no" };
+    let mut args = vec![
+        // The profile also selects one decoder thread. Frame threading delays output by one frame per extra thread.
+        "--profile=low-latency".to_string(),
+        "--untimed=yes".to_string(),
+        "--audio=no".to_string(),
+        "--cache=no".to_string(),
+        "--force-window=yes".to_string(),
+        "--force-seekable=no".to_string(),
+        format!("--hwdec={hwdec}"),
+        // Presenting must not wait for vsync. Frames queue up while the window opens, and a 60 Hz display can never drain a 60 fps backlog.
+        vsync_flag.to_string(),
+        "--vulkan-swap-mode=mailbox".to_string(),
+        "--opengl-swapinterval=0".to_string(),
+    ];
     // Extras come last so they can override the built in flags, and before the URL.
-    args.extend(
-        extra
-            .iter()
-            .map(|argument| argument.trim().to_string())
-            .filter(|argument| !argument.is_empty()),
-    );
-    args.push(format!("tcp://127.0.0.1:{relay_port}"));
+    args.extend(extra_mpv_args(extra));
+    args.push(format!("--input-ipc-client=fd://{ipc_fd}"));
+    args.push("-".to_string());
     args
 }
 
-fn free_tcp_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("failed to reserve a loopback port: {e}"))?;
-    listener
-        .local_addr()
-        .map(|address| address.port())
-        .map_err(|e| format!("failed to read the reserved port: {e}"))
+/// Arguments for the windowless audio player.
+fn audio_mpv_args(ipc_fd: RawFd, extra: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--profile=low-latency".to_string(),
+        "--cache=no".to_string(),
+        // Lower audio buffers built a large backlog in testing.
+        "--audio-buffer=0.05".to_string(),
+    ];
+    args.extend(extra_mpv_args(extra));
+    // These follow the extras because window options must not open a second window.
+    args.extend(
+        [
+            "--video=no",
+            "--force-window=no",
+            "--load-scripts=no",
+            "--input-ipc-server=",
+            "--keep-open=no",
+            "--terminal=no",
+        ]
+        .map(str::to_string),
+    );
+    args.push(format!("--input-ipc-client=fd://{ipc_fd}"));
+    args.push("-".to_string());
+    args
 }
 
-/// Wait until gst-launch has opened the MPEG-TS listener.
-fn wait_for_listener(gst: &mut Child, port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + BRIDGE_READY_TIMEOUT;
+fn extra_mpv_args(extra: &[String]) -> impl Iterator<Item = String> + '_ {
+    extra
+        .iter()
+        .map(|argument| argument.trim().to_string())
+        .filter(|argument| !argument.is_empty())
+}
+
+fn monitor(
+    players: &mut Players,
+    mut audio_drain: Option<PipeReader>,
+    ready: &AtomicBool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + STREAM_READY_TIMEOUT;
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(status) = gst
-            .try_wait()
-            .map_err(|e| format!("failed to check gst-launch-1.0: {e}"))?
-        {
+        let gst_status = exit_status(&mut players.gst, "gst-launch-1.0")?;
+        let mpv_status = exit_status(&mut players.video, "mpv")?;
+        if let Some(status) = gst_status {
+            if status.success() {
+                return Ok(());
+            }
             return Err(format!(
-                "gst-launch-1.0 exited before the bridge was ready ({status})"
+                "the WHEP bridge stopped ({status}). Check that the stream is live and that codec matches the stream."
             ));
         }
-        if tcp_port_listening(port) {
-            return Ok(());
+        if let Some(status) = mpv_status {
+            if status.success() {
+                return Ok(());
+            }
+            return Err(format!("mpv exited ({status})"));
         }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for the MPEG-TS bridge".to_string());
+        if audio_drain.is_some() && exit_status(&mut players.audio, "mpv")?.is_some() {
+            // Without a reader the bridge would fail on the closed pipe and take the video down.
+            if let Some(mut reader) = audio_drain.take() {
+                std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+            }
+        }
+        if !ready.load(Ordering::Acquire) && Instant::now() >= deadline {
+            return Err(
+                "timed out waiting for the WHEP stream. Check that the stream is live and that codec matches the stream."
+                    .to_string(),
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// A loopback relay that serves mpv a current program table and live packets.
-///
-/// tcpserversink sends the caps streamheader to every new client. mpegtsmux
-/// builds that streamheader once, before the video caps are known, so it can
-/// advertise audio only. mpv then probes an audio-only program table and never
-/// selects the video track. The relay keeps a single connection to GStreamer,
-/// remembers the newest complete program table, and starts each mpv connection
-/// with that table.
-struct Relay {
-    port: u16,
-    state: Arc<RelayState>,
-}
-
-#[derive(Default)]
-struct RelayState {
-    ready: AtomicBool,
-    stop: AtomicBool,
-    error: Mutex<Option<String>>,
-}
-
-impl Relay {
-    fn start(gst_port: u16, expected_streams: usize) -> Result<Self, String> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .map_err(|e| format!("failed to start the MPEG-TS relay: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed to configure the MPEG-TS relay: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map(|address| address.port())
-            .map_err(|e| format!("failed to read the relay port: {e}"))?;
-        let state = Arc::new(RelayState::default());
-        let thread_state = Arc::clone(&state);
-        std::thread::Builder::new()
-            .name("watch-relay".to_string())
-            .spawn(move || relay_loop(listener, gst_port, expected_streams, thread_state))
-            .map_err(|e| format!("failed to start the MPEG-TS relay thread: {e}"))?;
-        Ok(Self { port, state })
+fn exit_status(child: &mut Option<Child>, name: &str) -> Result<Option<ExitStatus>, String> {
+    match child {
+        Some(child) => child
+            .try_wait()
+            .map_err(|e| format!("failed to check {name}: {e}")),
+        None => Ok(None),
     }
-
-    fn wait_ready(&self, gst: &mut Child) -> Result<(), String> {
-        let deadline = Instant::now() + BRIDGE_STREAMS_TIMEOUT;
-        loop {
-            if SHUTDOWN.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            if let Some(status) = gst
-                .try_wait()
-                .map_err(|e| format!("failed to check gst-launch-1.0: {e}"))?
-            {
-                return Err(format!(
-                    "gst-launch-1.0 exited before the stream was ready ({status})"
-                ));
-            }
-            if let Some(error) = self.error() {
-                return Err(error);
-            }
-            if self.state.ready.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if self.state.stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(
-                    "timed out waiting for the WHEP stream to announce every codec".to_string(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn error(&self) -> Option<String> {
-        self.state.error.lock().ok().and_then(|error| error.clone())
-    }
-
-    fn stop(&self) {
-        self.state.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-impl RelayState {
-    fn fail(&self, message: String) {
-        if !self.stop.load(Ordering::Relaxed) {
-            if let Ok(mut error) = self.error.lock() {
-                *error = Some(message);
-            }
-        }
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-fn relay_loop(
-    listener: TcpListener,
-    gst_port: u16,
-    expected_streams: usize,
-    state: Arc<RelayState>,
-) {
-    let mut gst = match TcpStream::connect(("127.0.0.1", gst_port)) {
-        Ok(stream) => stream,
-        Err(error) => {
-            state.fail(format!("failed to connect to the MPEG-TS bridge: {error}"));
-            return;
-        }
-    };
-    let _ = gst.set_nodelay(true);
-    let _ = gst.set_read_timeout(Some(RELAY_READ_TIMEOUT));
-
-    let mut reader = RelayReader::new(expected_streams);
-    let mut client = None;
-    let mut chunk = [0u8; 64 * 1024];
-
-    loop {
-        if state.stop.load(Ordering::Relaxed) {
-            return;
-        }
-
-        if client.is_none() && reader.ready() {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nodelay(true);
-                    let Some((pat, pmt)) = reader.headers() else {
-                        continue;
-                    };
-                    let mut stream = stream;
-                    if stream.write_all(&pat).is_err() || stream.write_all(&pmt).is_err() {
-                        continue;
-                    }
-                    client = Some(stream);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => {
-                    state.fail(format!("failed to accept the mpv connection: {error}"));
-                    return;
-                }
-            }
-        }
-
-        match gst.read(&mut chunk) {
-            Ok(0) => {
-                state.fail("the MPEG-TS bridge closed the connection".to_string());
-                return;
-            }
-            Ok(read) => {
-                let packets = reader.push(&chunk[..read]);
-                if let Some(stream) = client.as_mut() {
-                    if !packets.is_empty() && stream.write_all(&packets).is_err() {
-                        state.stop.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                }
-                if reader.ready() {
-                    state.ready.store(true, Ordering::Release);
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => {
-                state.fail(format!("failed to read from the MPEG-TS bridge: {error}"));
-                return;
-            }
-        }
-    }
-}
-
-struct RelayReader {
-    buffer: Vec<u8>,
-    expected_streams: usize,
-    pat: Option<[u8; TS_PACKET_SIZE]>,
-    pmt: Option<[u8; TS_PACKET_SIZE]>,
-}
-
-impl RelayReader {
-    fn new(expected_streams: usize) -> Self {
-        Self {
-            buffer: Vec::new(),
-            expected_streams,
-            pat: None,
-            pmt: None,
-        }
-    }
-
-    /// Add data and return the complete TS packets, retaining any partial tail.
-    fn push(&mut self, data: &[u8]) -> Vec<u8> {
-        self.buffer.extend_from_slice(data);
-        let Some(start) = find_packet_start(&self.buffer) else {
-            self.buffer.clear();
-            return Vec::new();
-        };
-        if start > 0 {
-            self.buffer.drain(..start);
-        }
-
-        let complete = self.buffer.len() / TS_PACKET_SIZE * TS_PACKET_SIZE;
-        let packets = self.buffer[..complete].to_vec();
-        for packet in packets.chunks_exact(TS_PACKET_SIZE) {
-            self.observe(packet);
-        }
-        self.buffer.drain(..complete);
-        packets
-    }
-
-    fn observe(&mut self, packet: &[u8]) {
-        if packet_is_pat(packet) {
-            let mut pat = [0u8; TS_PACKET_SIZE];
-            pat.copy_from_slice(packet);
-            self.pat = Some(pat);
-        }
-        if let Some(streams) = packet_pmt_streams(packet) {
-            if streams >= self.expected_streams {
-                let mut pmt = [0u8; TS_PACKET_SIZE];
-                pmt.copy_from_slice(packet);
-                self.pmt = Some(pmt);
-            }
-        }
-    }
-
-    fn ready(&self) -> bool {
-        self.pat.is_some() && self.pmt.is_some()
-    }
-
-    fn headers(&self) -> Option<([u8; TS_PACKET_SIZE], [u8; TS_PACKET_SIZE])> {
-        Some((self.pat?, self.pmt?))
-    }
-}
-
-/// Find a TS packet boundary, checking the next packet when it is available.
-fn find_packet_start(buffer: &[u8]) -> Option<usize> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        if buffer[offset] == TS_SYNC_BYTE {
-            let next = offset + TS_PACKET_SIZE;
-            let aligned = next >= buffer.len() || buffer[next] == TS_SYNC_BYTE;
-            if aligned {
-                return Some(offset);
-            }
-        }
-        offset += 1;
-    }
-    None
-}
-
-/// Return the PID and payload of a TS packet whose payload starts a section.
-fn packet_payload(packet: &[u8]) -> Option<(u16, &[u8])> {
-    if packet.len() != TS_PACKET_SIZE || packet[0] != TS_SYNC_BYTE {
-        return None;
-    }
-    if packet[1] & 0x40 == 0 {
-        return None;
-    }
-    let pid = (((packet[1] & 0x1f) as u16) << 8) | packet[2] as u16;
-    let adaptation = (packet[3] >> 4) & 0x03;
-    if adaptation != 1 && adaptation != 3 {
-        return None;
-    }
-
-    let mut offset = 4;
-    if adaptation == 3 {
-        offset += 1 + packet[4] as usize;
-    }
-    if offset >= TS_PACKET_SIZE {
-        return None;
-    }
-    offset += 1 + packet[offset] as usize;
-    if offset > TS_PACKET_SIZE {
-        return None;
-    }
-    Some((pid, &packet[offset..]))
-}
-
-/// Return true for a valid program association table on PID zero.
-fn packet_is_pat(packet: &[u8]) -> bool {
-    let Some((pid, section)) = packet_payload(packet) else {
-        return false;
-    };
-    if pid != 0 || section.len() < 12 || section[0] != 0 {
-        return false;
-    }
-    let section_length = (((section[1] & 0x0f) as usize) << 8) | section[2] as usize;
-    section_length >= 9
-        && (section_length - 9).is_multiple_of(4)
-        && 3 + section_length <= section.len()
-}
-
-/// Count the elementary streams in a single-packet PMT section.
-fn packet_pmt_streams(packet: &[u8]) -> Option<usize> {
-    let (_, section) = packet_payload(packet)?;
-    if section.len() < 12 || section[0] != PMT_TABLE_ID {
-        return None;
-    }
-
-    let section_length = (((section[1] & 0x0f) as usize) << 8) | section[2] as usize;
-    let end = 3 + section_length;
-    let crc_start = end.checked_sub(4)?;
-    if end > section.len() || crc_start < 12 {
-        return None;
-    }
-
-    let program_info_length = (((section[10] & 0x0f) as usize) << 8) | section[11] as usize;
-    let mut cursor = 12 + program_info_length;
-    if cursor > crc_start {
-        return None;
-    }
-    let mut streams = 0;
-    while cursor + 5 <= crc_start {
-        let es_info_length =
-            (((section[cursor + 3] & 0x0f) as usize) << 8) | section[cursor + 4] as usize;
-        streams += 1;
-        cursor += 5 + es_info_length;
-    }
-    Some(streams)
-}
-
-fn tcp_port_listening(port: u16) -> bool {
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in contents.lines().skip(1) {
-            let mut fields = line.split_whitespace();
-            let _slot = fields.next();
-            let Some(local) = fields.next() else {
-                continue;
-            };
-            let Some((_, local_port)) = local.rsplit_once(':') else {
-                continue;
-            };
-            if u16::from_str_radix(local_port, 16).ok() != Some(port) {
-                continue;
-            }
-            let _remote = fields.next();
-            if fields.next() == Some("0A") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn monitor(gst: &mut Child, mpv: &mut Child, relay: &Relay) -> Result<(), String> {
-    let mut gst_status = None;
-    let mut mpv_status = None;
-
-    loop {
-        if SHUTDOWN.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if gst_status.is_none() {
-            gst_status = gst
-                .try_wait()
-                .map_err(|e| format!("failed to check gst-launch-1.0: {e}"))?;
-        }
-        if mpv_status.is_none() {
-            mpv_status = mpv
-                .try_wait()
-                .map_err(|e| format!("failed to check mpv: {e}"))?;
-        }
-        if gst_status.is_some() || mpv_status.is_some() {
-            break;
-        }
-        if let Some(error) = relay.error() {
-            return Err(error);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    if let Some(status) = gst_status {
-        if !status.success() {
-            return Err(format!(
-                "the WHEP bridge stopped ({status}). Check that the stream is live and that codec matches the stream."
-            ));
-        }
-    }
-    if let Some(status) = mpv_status {
-        if !status.success() {
-            return Err(format!("mpv exited ({status})"));
-        }
-    }
-    Ok(())
 }
 
 fn stop_child(child: &mut Child, grace: Duration) {
@@ -1211,6 +1078,8 @@ mod tests {
     use std::io::Read;
     use std::sync::mpsc;
 
+    const VSYNC: &str = "--wayland-internal-vsync=no";
+
     fn config() -> Config {
         Config::default()
     }
@@ -1306,80 +1175,119 @@ mod tests {
     #[test]
     fn gst_arguments_use_named_pads_and_never_include_the_key() {
         let video = VideoChain::for_codec("h264").unwrap();
-        let args = gst_args("http://127.0.0.1:1234/api/whep", 4321, &video, true);
+        let args = gst_args("http://127.0.0.1:1234/api/whep", &video, 7, Some(9));
         let joined = args.join(" ");
         assert!(joined.contains("src.video_0"));
         assert!(joined.contains("src.audio_0"));
         assert!(joined.contains("signaller::whep-endpoint=http://127.0.0.1:1234/api/whep"));
-        assert!(joined.contains("mpegtsmux name=mux"));
-        assert!(joined.contains("tcpserversink host=127.0.0.1 port=4321 sync=false"));
-        assert!(joined.contains("mux."));
+        assert!(joined.contains("h264parse config-interval=-1"));
         assert!(!joined.contains("auth-token"));
         assert!(!joined.contains("secret"));
         assert!(args.iter().all(|argument| !argument.contains(' ')));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "h264parse" && pair[1] == "config-interval=-1"));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "tcpserversink" && pair[1] == "host=127.0.0.1"));
     }
 
     #[test]
-    fn mpv_uses_software_decode_by_default() {
-        let args = mpv_args(4321, false, &[]);
+    fn video_and_audio_use_separate_muxers() {
+        let video = VideoChain::for_codec("h264").unwrap();
+        let args = gst_args("http://127.0.0.1:1/api/whep", &video, 7, Some(9));
+        let muxers = args.iter().filter(|argument| *argument == "matroskamux");
+        assert_eq!(muxers.count(), 2);
+        assert!(args.contains(&"fd=7".to_string()));
+        assert!(args.contains(&"fd=9".to_string()));
+
+        let args = gst_args("http://127.0.0.1:1/api/whep", &video, 7, None);
+        assert!(!args.contains(&"src.audio_0".to_string()));
+    }
+
+    #[test]
+    fn the_video_player_shows_frames_on_arrival() {
+        let args = video_mpv_args(8, false, VSYNC, &[]);
+        assert!(args.contains(&"--untimed=yes".to_string()));
+        assert!(args.contains(&"--audio=no".to_string()));
         assert!(args.contains(&"--hwdec=no".to_string()));
-        assert!(args.contains(&"--vd-lavc-threads=4".to_string()));
-        assert!(!args
-            .iter()
-            .any(|argument| argument.starts_with("--hwdec=auto")));
-        assert_eq!(args.last().unwrap(), "tcp://127.0.0.1:4321");
+        assert!(args.contains(&"--input-ipc-client=fd://8".to_string()));
+        assert_eq!(args.last().unwrap(), "-");
     }
 
     #[test]
     fn mpv_can_use_hardware_decode() {
-        let args = mpv_args(4321, true, &[]);
+        let args = video_mpv_args(8, true, VSYNC, &[]);
         assert!(args.contains(&"--hwdec=auto-safe".to_string()));
-        assert!(args.contains(&"--vd-lavc-threads=1".to_string()));
-        assert!(!args.contains(&"--vd-lavc-threads=4".to_string()));
+        assert!(!args.contains(&"--hwdec=no".to_string()));
     }
 
     #[test]
-    fn mpv_keeps_live_buffers_small() {
-        let args = mpv_args(4321, false, &[]);
-        assert!(args.contains(&"--demuxer-readahead-secs=0.2".to_string()));
-        assert!(args.contains(&"--audio-buffer=0.05".to_string()));
-    }
-
-    #[test]
-    fn mpv_extra_flags_come_before_the_url() {
+    fn mpv_extra_flags_come_after_the_defaults_and_before_the_url() {
         let extra = vec![
             "--mute=yes".to_string(),
-            " --geometry=640x360+10+10 ".to_string(),
-            "--demuxer-readahead-secs=1".to_string(),
+            " --untimed=no ".to_string(),
+            "  ".to_string(),
         ];
-        let args = mpv_args(4321, false, &extra);
-        let url = args
-            .iter()
-            .position(|argument| argument == "tcp://127.0.0.1:4321")
-            .unwrap();
-        let mute = args
-            .iter()
-            .position(|argument| argument == "--mute=yes")
-            .unwrap();
-        let readahead = args
-            .iter()
-            .position(|argument| argument == "--demuxer-readahead-secs=0.2")
-            .unwrap();
-        let override_readahead = args
-            .iter()
-            .position(|argument| argument == "--demuxer-readahead-secs=1")
-            .unwrap();
-        assert!(mute < url);
-        assert!(readahead < override_readahead);
-        assert!(override_readahead < url);
-        assert!(args.contains(&"--geometry=640x360+10+10".to_string()));
-        assert_eq!(args.last().unwrap(), "tcp://127.0.0.1:4321");
+        let args = video_mpv_args(8, false, VSYNC, &extra);
+        let position = |flag: &str| args.iter().position(|argument| argument == flag).unwrap();
+        assert!(position("--untimed=yes") < position("--untimed=no"));
+        assert!(position("--mute=yes") < position("-"));
+        assert!(args.iter().all(|argument| !argument.trim().is_empty()));
+    }
+
+    #[test]
+    fn extra_flags_cannot_open_an_audio_window() {
+        let extra = vec!["--force-window=yes".to_string(), "--mute=no".to_string()];
+        let args = audio_mpv_args(10, &extra);
+        let position = |flag: &str| args.iter().position(|argument| argument == flag).unwrap();
+        assert!(position("--force-window=yes") < position("--force-window=no"));
+        assert!(args.contains(&"--mute=no".to_string()));
+        assert!(args.contains(&"--video=no".to_string()));
+        assert_eq!(args.last().unwrap(), "-");
+    }
+
+    #[test]
+    fn controls_are_mirrored_and_a_pause_mutes_the_audio() {
+        let change = |name: &str, data: serde_json::Value| serde_json::json!({"event": "property-change", "name": name, "data": data});
+        let mute =
+            |value: bool| Some(serde_json::json!({"command": ["set_property", "mute", value]}));
+        let mut controls = Controls::default();
+
+        assert_eq!(controls.update(&change("mute", false.into())), mute(false));
+        assert_eq!(controls.update(&change("pause", true.into())), mute(true));
+        assert_eq!(controls.update(&change("pause", false.into())), mute(false));
+        assert_eq!(controls.update(&change("mute", true.into())), mute(true));
+        assert_eq!(
+            controls.update(&change("volume", 40.0.into())),
+            Some(serde_json::json!({"command": ["set_property", "volume", 40.0]}))
+        );
+        assert_eq!(
+            controls.update(&serde_json::json!({"event": "file-loaded"})),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_large_audio_cache_counts_as_backlog() {
+        let event = |data: &str| {
+            format!(
+                r#"{{"event":"property-change","id":1,"name":"demuxer-cache-duration","data":{data}}}"#
+            )
+        };
+        assert!(has_audio_backlog(&event("0.44")));
+        assert!(!has_audio_backlog(&event("0.02")));
+        assert!(!has_audio_backlog(&event("null")));
+        assert!(!has_audio_backlog(r#"{"event":"file-loaded"}"#));
+        assert!(!has_audio_backlog("not json"));
+    }
+
+    #[test]
+    fn inherited_descriptors_reach_the_child() {
+        let (mut reader, writer) = media_pipe().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("echo ok >&{}", writer.as_raw_fd())]);
+        inherit_fd(&mut command, writer.into());
+        let mut child = spawn(command, "sh").unwrap();
+        let mut output = String::new();
+        // Reaching the end also proves the parent copy was closed.
+        reader.read_to_string(&mut output).unwrap();
+        assert_eq!(output, "ok\n");
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
@@ -1388,126 +1296,6 @@ mod tests {
         assert!(error.contains("VP8"));
         assert!(VideoChain::for_codec("h264").is_ok());
         assert!(VideoChain::for_codec("auto").is_ok());
-    }
-
-    #[test]
-    fn a_listening_port_is_detected() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(tcp_port_listening(port));
-    }
-
-    #[test]
-    fn a_complete_program_table_announces_both_streams() {
-        let mut reader = RelayReader::new(2);
-        let mut data = Vec::new();
-        data.extend_from_slice(&pat_packet());
-        data.extend_from_slice(&pmt_packet(2));
-
-        let packets = reader.push(&data);
-
-        assert_eq!(packets.len(), 2 * TS_PACKET_SIZE);
-        assert!(reader.ready());
-        let (pat, pmt) = reader.headers().unwrap();
-        assert_eq!(pat[0], TS_SYNC_BYTE);
-        assert_eq!(pmt[0], TS_SYNC_BYTE);
-    }
-
-    #[test]
-    fn an_audio_only_table_is_not_ready_for_two_streams() {
-        let mut reader = RelayReader::new(2);
-        let mut data = Vec::new();
-        data.extend_from_slice(&pat_packet());
-        data.extend_from_slice(&pmt_packet(1));
-
-        reader.push(&data);
-
-        assert!(!reader.ready());
-    }
-
-    #[test]
-    fn a_table_split_across_reads_is_reassembled() {
-        let mut reader = RelayReader::new(2);
-        let mut data = Vec::new();
-        data.extend_from_slice(&pat_packet());
-        data.extend_from_slice(&pmt_packet(2));
-
-        let first = reader.push(&data[..TS_PACKET_SIZE + 100]);
-        assert_eq!(first.len(), TS_PACKET_SIZE);
-        assert!(!reader.ready());
-
-        let second = reader.push(&data[TS_PACKET_SIZE + 100..]);
-        assert_eq!(second.len(), TS_PACKET_SIZE);
-        assert!(reader.ready());
-    }
-
-    #[test]
-    fn a_partial_packet_is_kept_for_the_next_read() {
-        let mut reader = RelayReader::new(2);
-        let packet = pat_packet();
-
-        assert!(reader.push(&packet[..100]).is_empty());
-        assert_eq!(reader.push(&packet[100..]).len(), TS_PACKET_SIZE);
-    }
-
-    #[test]
-    fn a_program_association_table_must_come_from_pid_zero() {
-        let mut packet = pat_packet();
-        packet[2] = 0x01;
-
-        assert!(!packet_is_pat(&packet));
-    }
-
-    fn pat_packet() -> [u8; TS_PACKET_SIZE] {
-        let mut packet = [0xff; TS_PACKET_SIZE];
-        packet[0] = TS_SYNC_BYTE;
-        packet[1] = 0x40;
-        packet[2] = 0x00;
-        packet[3] = 0x10;
-        packet[4] = 0x00;
-        packet[5] = 0x00;
-        let section_length = 9 + 4;
-        packet[6] = 0xb0 | ((section_length >> 8) as u8 & 0x0f);
-        packet[7] = (section_length & 0xff) as u8;
-        packet[8] = 0x00;
-        packet[9] = 0x01;
-        packet[10] = 0xc1;
-        packet[11] = 0x00;
-        packet[12] = 0x00;
-        packet[13] = 0x00;
-        packet[14] = 0x01;
-        packet[15] = 0xf0;
-        packet[16] = 0x00;
-        packet
-    }
-
-    fn pmt_packet(streams: usize) -> [u8; TS_PACKET_SIZE] {
-        let mut packet = [0xff; TS_PACKET_SIZE];
-        packet[0] = TS_SYNC_BYTE;
-        packet[1] = 0x40;
-        packet[2] = 0x00;
-        packet[3] = 0x10;
-        packet[4] = 0x00;
-        packet[5] = PMT_TABLE_ID;
-        let section_length = 9 + streams * 5 + 4;
-        packet[6] = 0xb0 | ((section_length >> 8) as u8 & 0x0f);
-        packet[7] = (section_length & 0xff) as u8;
-        packet[8] = 0x00;
-        packet[9] = 0x01;
-        packet[10] = 0xc1;
-        packet[13] = 0x01;
-        packet[14] = 0x00;
-        packet[15] = 0xf0;
-        packet[16] = 0x00;
-        for stream in 0..streams {
-            let offset = 17 + stream * 5;
-            packet[offset] = 0x1b;
-            packet[offset + 1] = 0x01;
-            packet[offset + 2] = stream as u8;
-            packet[offset + 3] = 0xf0;
-            packet[offset + 4] = 0x00;
-        }
-        packet
     }
 
     #[test]

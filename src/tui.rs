@@ -52,7 +52,7 @@ const FIELDS: &[Field] = &[
     Field {
         key: "watch_hardware_decode",
         label: "Watch hardware decoding",
-        help: "Off uses software decoding with four threads for lower latency",
+        help: "Off uses software decoding for lower latency",
         section: "Watch",
     },
     Field {
