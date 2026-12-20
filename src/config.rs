@@ -72,12 +72,9 @@ impl Default for Config {
             audio_bitrate: 128,
             audio_sources: vec![
                 r"app-inverse:TeamSpeak(?: \[\d+\])?".to_string(),
-                "app-inverse:TeamSpeak".to_string(),
                 "app-inverse:discord".to_string(),
                 "app-inverse:plasmashell".to_string(),
                 "app-inverse:pipewire".to_string(),
-                "app-inverse:linuxsoundboard.local_playback".to_string(),
-                "app-inverse:linuxsoundboard.virtual_mic_feeder".to_string(),
             ],
             teamspeak: false,
             teamspeak_process: "TeamSpeak".to_string(),
@@ -375,7 +372,7 @@ mod tests {
         assert_eq!(
             config.audio_argument().as_deref(),
             Some(
-                r"app-inverse:TeamSpeak(?: \[\d+\])?|app-inverse:discord|app-inverse:plasmashell|app-inverse:pipewire|app-inverse:linuxsoundboard.local_playback|app-inverse:linuxsoundboard.virtual_mic_feeder"
+                r"app-inverse:TeamSpeak(?: \[\d+\])?|app-inverse:discord|app-inverse:plasmashell|app-inverse:pipewire"
             )
         );
 

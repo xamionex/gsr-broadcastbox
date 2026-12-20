@@ -141,8 +141,6 @@ audio_sources = [
     "app-inverse:discord",
     "app-inverse:plasmashell",
     "app-inverse:pipewire",
-    "app-inverse:linuxsoundboard.local_playback",
-    "app-inverse:linuxsoundboard.virtual_mic_feeder",
 ]
 ```
 
